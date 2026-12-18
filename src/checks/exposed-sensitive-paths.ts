@@ -10,9 +10,37 @@ export interface PathProbeResult {
   exposed: boolean;
 }
 
+function isLikelyHtmlFallback(contentType: string | null, bodySample: string): boolean {
+  const ct = (contentType ?? '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+    return true;
+  }
+  const trimmed = bodySample.trimStart().toLowerCase();
+  return trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
+}
+
+function matchesSensitiveArtifact(path: string, contentType: string | null, bodySample: string): boolean {
+  if (isLikelyHtmlFallback(contentType, bodySample) && path !== '/phpinfo.php') {
+    return false;
+  }
+
+  switch (path) {
+    case '/.env':
+      return /^[A-Z0-9_]{2,}=/m.test(bodySample);
+    case '/.git/HEAD':
+      return /^(?:ref:\s*refs\/|[0-9a-f]{40,64}\b)/im.test(bodySample.trim());
+    case '/phpinfo.php':
+      return /PHP Version|phpinfo\(\)|Zend Engine/i.test(bodySample);
+    case '/backup.sql':
+      return /(?:CREATE\s+TABLE|INSERT\s+INTO|--\s*(?:PostgreSQL|MySQL|MariaDB|pg_dump))/i.test(bodySample);
+    default:
+      return true;
+  }
+}
+
 /**
  * Probes sensitive paths (/.env, /.git/HEAD, /phpinfo.php, /backup.sql) on a target URL
- * with SSRF protection enabled by default.
+ * with SSRF protection enabled by default and content-signature checks to prevent SPA false positives.
  */
 export async function checkExposedSensitivePaths(
   baseUrl: string,
@@ -34,7 +62,12 @@ export async function checkExposedSensitivePaths(
       redirect: 'manual',
       signal: AbortSignal.timeout(5000)
     });
-    const exposed = res.status >= 200 && res.status < 300;
+    let exposed = false;
+    if (res.status >= 200 && res.status < 300) {
+      const contentType = res.headers?.get('content-type') ?? null;
+      const bodySample = typeof res.text === 'function' ? (await res.text()).slice(0, 2048) : '';
+      exposed = bodySample.length === 0 ? true : matchesSensitiveArtifact(sensitivePath, contentType, bodySample);
+    }
     probes.push({ path: sensitivePath, status: res.status, exposed });
 
     if (exposed) {

@@ -19,7 +19,7 @@ export function checkDockerUfwBypass(dockerPsOutput: string): CheckResult<{ bind
 
   const bindings: DockerPortBinding[] = [];
   const findings: CheckFinding[] = [];
-  const portRegex = /(0\.0\.0\.0|\[::\]|::|127\.0\.0\.1|\[::1\]):(\d+)->(\d+\/(?:tcp|udp))/g;
+  const portRegex = /(0\.0\.0\.0|\[::\]|:::|::|127\.0\.0\.1|\[::1\]):?(\d+(?:-\d+)?)->(\d+(?:-\d+)?\/(?:tcp|udp))/g;
 
   for (const line of lines) {
     const tokens = line.split(/\s{2,}|\t+/);
@@ -28,7 +28,7 @@ export function checkDockerUfwBypass(dockerPsOutput: string): CheckResult<{ bind
     let match: RegExpExecArray | null;
     portRegex.lastIndex = 0;
     while ((match = portRegex.exec(line)) !== null) {
-      const hostIp = match[1];
+      const hostIp = match[1] === ':::' ? '::' : match[1];
       const hostPort = match[2];
       const containerPort = match[3];
       bindings.push({ container: containerName, hostIp, hostPort, containerPort });

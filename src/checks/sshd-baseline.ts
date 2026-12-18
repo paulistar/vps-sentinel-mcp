@@ -28,10 +28,32 @@ export function checkSshdBaseline(sshdConfigContent: string): CheckResult<SshdPa
 
   const permitRootLogin = directives.get('permitrootlogin') ?? null;
   const passwordAuthentication = directives.get('passwordauthentication') ?? null;
+  const permitEmptyPasswords = directives.get('permitemptypasswords') ?? null;
+  const includeDirective = directives.get('include') ?? null;
   const maxAuthRaw = directives.get('maxauthtries');
   const maxAuthTries = maxAuthRaw !== undefined ? Number.parseInt(maxAuthRaw, 10) : null;
 
   const findings: CheckFinding[] = [];
+
+  if (permitEmptyPasswords && permitEmptyPasswords.toLowerCase() === 'yes') {
+    findings.push({
+      check: 'sshd-baseline',
+      severity: 'high',
+      title: 'SSH PermitEmptyPasswords is enabled',
+      detail: 'PermitEmptyPasswords is set to "yes", allowing login with empty passwords.',
+      recommendation: 'Set "PermitEmptyPasswords no" in /etc/ssh/sshd_config.'
+    });
+  }
+
+  if (includeDirective) {
+    findings.push({
+      check: 'sshd-baseline',
+      severity: 'low',
+      title: 'sshd_config uses Include drop-in files',
+      detail: `Directive "Include ${includeDirective}" may override settings (e.g., 50-cloud-init.conf enabling PasswordAuthentication).`,
+      recommendation: 'Verify all drop-in files matched by Include or run "sshd -T" to inspect effective runtime configuration.'
+    });
+  }
 
   if (!permitRootLogin || permitRootLogin.toLowerCase() === 'yes') {
     findings.push({

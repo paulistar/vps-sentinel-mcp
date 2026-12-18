@@ -58,15 +58,57 @@ export function auditSecurityHeadersMap(
   const findings: CheckFinding[] = [];
 
   for (const spec of REQUIRED_SECURITY_HEADERS) {
-    if (normalized[spec.name]) {
-      present.push(spec.name);
-    } else {
+    const val = normalized[spec.name];
+    if (!val) {
       missing.push(spec.name);
       findings.push({
         check: 'http-security-headers',
         severity: spec.severity,
         title: `Missing ${spec.name} header`,
         detail: `Response does not include the "${spec.name}" security header.`,
+        recommendation: spec.recommendation
+      });
+      continue;
+    }
+
+    present.push(spec.name);
+
+    if (spec.name === 'strict-transport-security') {
+      const maxAgeMatch = /max-age=(\d+)/i.exec(val);
+      const maxAge = maxAgeMatch ? Number.parseInt(maxAgeMatch[1], 10) : 0;
+      if (!maxAgeMatch || maxAge < 15_552_000) {
+        findings.push({
+          check: 'http-security-headers',
+          severity: 'high',
+          title: 'Weak strict-transport-security max-age',
+          detail: `HSTS header "${val}" sets max-age=${maxAge} (below 15552000 seconds / 6 months).`,
+          recommendation: spec.recommendation
+        });
+      }
+    } else if (spec.name === 'content-security-policy') {
+      if (/(?:default-src|script-src)[^;]*(?:\s\*|'unsafe-inline'|'unsafe-eval')/i.test(val)) {
+        findings.push({
+          check: 'http-security-headers',
+          severity: 'medium',
+          title: 'Permissive Content-Security-Policy directive',
+          detail: `CSP contains wildcard (*) or unsafe-inline/unsafe-eval in script/default-src: "${val.slice(0, 120)}".`,
+          recommendation: spec.recommendation
+        });
+      }
+    } else if (spec.name === 'x-content-type-options' && val.toLowerCase() !== 'nosniff') {
+      findings.push({
+        check: 'http-security-headers',
+        severity: 'medium',
+        title: 'Invalid x-content-type-options header',
+        detail: `Expected "nosniff", received "${val}".`,
+        recommendation: spec.recommendation
+      });
+    } else if (spec.name === 'x-frame-options' && !/^(?:DENY|SAMEORIGIN)$/i.test(val)) {
+      findings.push({
+        check: 'http-security-headers',
+        severity: 'medium',
+        title: 'Weak x-frame-options header',
+        detail: `Expected "DENY" or "SAMEORIGIN", received "${val}".`,
         recommendation: spec.recommendation
       });
     }

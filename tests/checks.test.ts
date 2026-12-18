@@ -79,10 +79,16 @@ describe('exposed-sensitive-paths and SSRF guard', () => {
     await expect(assertSafePublicUrl('http://localhost:8080/')).rejects.toThrow(/SSRF Guard/);
   });
 
-  it('flags exposed /.env and /backup.sql with mocked fetch', async () => {
+  it('flags exposed /.env and /backup.sql with mocked fetch and ignores SPA HTML 200 fallbacks', async () => {
     const mockFetch = async (url: string) => {
-      if (url.endsWith('/.env') || url.endsWith('/backup.sql')) {
-        return new Response('SECRET=1', { status: 200 });
+      if (url.endsWith('/.env')) {
+        return new Response('SECRET=1', { status: 200, headers: { 'content-type': 'text/plain' } });
+      }
+      if (url.endsWith('/backup.sql')) {
+        return new Response('-- PostgreSQL dump\nCREATE TABLE users (id int);', {
+          status: 200,
+          headers: { 'content-type': 'application/sql' }
+        });
       }
       return new Response('Not Found', { status: 404 });
     };
@@ -97,6 +103,44 @@ describe('exposed-sensitive-paths and SSRF guard', () => {
       'Sensitive path exposed: /.env',
       'Sensitive path exposed: /backup.sql'
     ]);
+
+    const spaFallbackFetch = async () =>
+      new Response('<!doctype html><html><body>SPA</body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' }
+      });
+
+    const spaRes = await checkExposedSensitivePaths('https://example.com', {
+      fetchFn: spaFallbackFetch,
+      lookup: PUBLIC_LOOKUP
+    });
+    expect(spaRes.ok).toBe(true);
+    expect(spaRes.findings).toHaveLength(0);
+  });
+
+  it('flags weak HSTS max-age and permissive CSP directives', async () => {
+    const { auditSecurityHeadersMap } = await import('../src/checks/http-security-headers.js');
+    const weak = auditSecurityHeadersMap({
+      'strict-transport-security': 'max-age=0',
+      'content-security-policy': "default-src * 'unsafe-inline'",
+      'x-frame-options': 'SAMEORIGIN',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'strict-origin-when-cross-origin',
+      'permissions-policy': 'camera=()'
+    });
+    expect(weak.ok).toBe(false);
+    expect(weak.findings.map((f) => f.title)).toEqual([
+      'Weak strict-transport-security max-age',
+      'Permissive Content-Security-Policy directive'
+    ]);
+  });
+
+  it('detects Docker triple-colon ::: and port ranges bypassing UFW', async () => {
+    const { checkDockerUfwBypass } = await import('../src/checks/docker-ufw-bypass.js');
+    const sample = 'abc123  postgres:16  :::5432->5432/tcp, 0.0.0.0:8080-8085->8080-8085/tcp  pg_db';
+    const res = checkDockerUfwBypass(sample);
+    expect(res.ok).toBe(false);
+    expect(res.findings).toHaveLength(2);
   });
 });
 
@@ -161,6 +205,17 @@ describe('sshd-baseline', () => {
     const res = checkSshdBaseline(hardened);
     expect(res.ok).toBe(true);
     expect(res.findings).toHaveLength(0);
+
+    const withIncludeAndEmpty = [
+      'Include /etc/ssh/sshd_config.d/*.conf',
+      'PermitRootLogin no',
+      'PasswordAuthentication no',
+      'PermitEmptyPasswords yes',
+      'MaxAuthTries 3'
+    ].join('\n');
+    const res2 = checkSshdBaseline(withIncludeAndEmpty);
+    expect(res2.ok).toBe(false);
+    expect(res2.findings).toHaveLength(2);
   });
 });
 
