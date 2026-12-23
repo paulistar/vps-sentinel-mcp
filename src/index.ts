@@ -5,4 +5,5 @@ export * from './checks/http-security-headers.js';
 export * from './checks/exposed-sensitive-paths.js';
 export * from './checks/tls-expiry.js';
 export * from './checks/sshd-baseline.js';
+export * from './checks/gdpr-third-party-leaks.js';
 export { createSentinelServer } from './server.js';

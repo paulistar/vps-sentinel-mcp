@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   assertSafePublicUrl,
+  auditHtmlForGdprThirdPartyLeaks,
   auditSecurityHeadersMap,
   checkDockerUfwBypass,
   checkExposedSensitivePaths,
+  checkGdprThirdPartyLeaks,
   checkHttpSecurityHeaders,
   checkSshdBaseline,
   checkTlsExpiry,
+  computeToolManifestHash,
   createSentinelServer
 } from '../src/index.js';
 
@@ -223,5 +226,45 @@ describe('MCP server initialization', () => {
   it('creates an McpServer instance cleanly', () => {
     const server = createSentinelServer();
     expect(server).toBeDefined();
+  });
+
+  it('audits pre-consent Google Fonts and eager trackers via gdpr-third-party-leaks', async () => {
+    const leakyHtml = `<!doctype html><html><head>
+      <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter" />
+      <script src="https://connect.facebook.net/en_US/fbevents.js"></script>
+    </head><body></body></html>`;
+
+    const badRes = auditHtmlForGdprThirdPartyLeaks(leakyHtml, 'https://example.com');
+    expect(badRes.ok).toBe(false);
+    expect(badRes.metadata.externalFontRequests).toHaveLength(1);
+    expect(badRes.metadata.unconsentedTrackers).toContain('Meta Pixel');
+    expect(badRes.metadata.hasJsonLd).toBe(false);
+
+    const cleanHtml = `<!doctype html><html><head>
+      <script type="application/ld+json">{"@type":"Organization"}</script>
+      <script type="text/plain" data-consent="marketing" src="https://connect.facebook.net/en_US/fbevents.js"></script>
+    </head><body></body></html>`;
+    const okRes = auditHtmlForGdprThirdPartyLeaks(cleanHtml, 'https://example.com');
+    expect(okRes.ok).toBe(true);
+    expect(okRes.metadata.hasJsonLd).toBe(true);
+
+    await expect(checkGdprThirdPartyLeaks('http://127.0.0.1/')).rejects.toThrow(/SSRF Guard/);
+  });
+
+  it('computes deterministic SHA-256 tool manifest hashes', () => {
+    const manifest = computeToolManifestHash([
+      {
+        name: 'audit_sshd_baseline',
+        description: 'Read-only parser',
+        parameterKeys: ['b', 'a'],
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+    ]);
+    expect(manifest[0].sha256).toMatch(/^[a-f0-9]{64}$/);
   });
 });

@@ -23,6 +23,8 @@ flowchart LR
 | `audit_exposed_sensitive_paths` | HTTP(S) Base URL | Probes `/.env`, `/.git/HEAD`, `/phpinfo.php`, `/backup.sql` with built-in SSRF protection |
 | `audit_tls_expiry` | Host + Port | Inspects certificate validity and remaining days via `node:tls` |
 | `audit_sshd_baseline` | `sshd_config` | Audits `PermitRootLogin`, `PasswordAuthentication`, and `MaxAuthTries` |
+| `audit_gdpr_third_party_leaks` | HTML / URL | Audits pre-consent external fonts, unconsented third-party trackers, and JSON-LD presence |
+| `get_tool_manifest_hash` | MCP Server | Returns canonical SHA-256 tool schema digests and safety annotations (`readOnlyHint`, `destructiveHint`) |
 
 ## Usage
 
