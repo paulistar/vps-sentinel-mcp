@@ -6,31 +6,52 @@ export interface SshdParsedConfig {
   maxAuthTries: number | null;
 }
 
+function unquoteSshValue(raw: string): string {
+  const withoutComment = raw.split('#')[0].trim();
+  const quoted = /^"(.*)"$/.exec(withoutComment);
+  return (quoted ? quoted[1] : withoutComment).trim();
+}
+
 /**
- * Parses an sshd_config file and evaluates PermitRootLogin, PasswordAuthentication,
- * and MaxAuthTries against hardening baselines.
+ * Parses an sshd_config file (including Keyword=Value, quoted values, and Match blocks)
+ * and evaluates PermitRootLogin, PasswordAuthentication, PermitEmptyPasswords, and MaxAuthTries.
  */
 export function checkSshdBaseline(sshdConfigContent: string): CheckResult<SshdParsedConfig> {
-  const directives = new Map<string, string>();
+  const globalDirectives = new Map<string, string>();
+  const matchBlocks: Array<{ header: string; directives: Map<string, string> }> = [];
+  let currentMatch: { header: string; directives: Map<string, string> } | null = null;
+
   const lines = sshdConfigContent.split(/\r?\n/);
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    const match = /^([A-Za-z0-9_]+)\s+(.+)$/.exec(trimmed);
+    const match = /^([A-Za-z0-9_]+)(?:\s*=\s*|\s+)(.+)$/.exec(trimmed);
     if (!match) continue;
+
     const key = match[1].toLowerCase();
-    const value = match[2].split('#')[0].trim();
-    if (!directives.has(key)) {
-      directives.set(key, value);
+    const value = unquoteSshValue(match[2]);
+
+    if (key === 'match') {
+      currentMatch = { header: value, directives: new Map<string, string>() };
+      matchBlocks.push(currentMatch);
+      continue;
+    }
+
+    if (currentMatch) {
+      if (!currentMatch.directives.has(key)) {
+        currentMatch.directives.set(key, value);
+      }
+    } else if (!globalDirectives.has(key)) {
+      globalDirectives.set(key, value);
     }
   }
 
-  const permitRootLogin = directives.get('permitrootlogin') ?? null;
-  const passwordAuthentication = directives.get('passwordauthentication') ?? null;
-  const permitEmptyPasswords = directives.get('permitemptypasswords') ?? null;
-  const includeDirective = directives.get('include') ?? null;
-  const maxAuthRaw = directives.get('maxauthtries');
+  const permitRootLogin = globalDirectives.get('permitrootlogin') ?? null;
+  const passwordAuthentication = globalDirectives.get('passwordauthentication') ?? null;
+  const permitEmptyPasswords = globalDirectives.get('permitemptypasswords') ?? null;
+  const includeDirective = globalDirectives.get('include') ?? null;
+  const maxAuthRaw = globalDirectives.get('maxauthtries');
   const maxAuthTries = maxAuthRaw !== undefined ? Number.parseInt(maxAuthRaw, 10) : null;
 
   const findings: CheckFinding[] = [];
@@ -75,7 +96,7 @@ export function checkSshdBaseline(sshdConfigContent: string): CheckResult<SshdPa
     });
   }
 
-  if (maxAuthTries === null || Number.isNaN(maxAuthTries) || maxAuthTries > 4) {
+  if (maxAuthTries === null || Number.isNaN(maxAuthTries) || maxAuthTries <= 0 || maxAuthTries > 4) {
     findings.push({
       check: 'sshd-baseline',
       severity: 'medium',
@@ -83,6 +104,52 @@ export function checkSshdBaseline(sshdConfigContent: string): CheckResult<SshdPa
       detail: `MaxAuthTries is "${maxAuthTries ?? 'unset (default 6)'}".`,
       recommendation: 'Set "MaxAuthTries 3" or "MaxAuthTries 4" in /etc/ssh/sshd_config to limit brute-force attempts.'
     });
+  }
+
+  for (const block of matchBlocks) {
+    const mRoot = block.directives.get('permitrootlogin');
+    if (mRoot && mRoot.toLowerCase() === 'yes') {
+      findings.push({
+        check: 'sshd-baseline',
+        severity: 'high',
+        title: `Match block (${block.header}) enables PermitRootLogin`,
+        detail: `Conditional Match block "${block.header}" sets PermitRootLogin to "yes".`,
+        recommendation: 'Set "PermitRootLogin no" inside Match blocks as well.'
+      });
+    }
+    const mPass = block.directives.get('passwordauthentication');
+    if (mPass && mPass.toLowerCase() === 'yes') {
+      findings.push({
+        check: 'sshd-baseline',
+        severity: 'high',
+        title: `Match block (${block.header}) enables PasswordAuthentication`,
+        detail: `Conditional Match block "${block.header}" sets PasswordAuthentication to "yes".`,
+        recommendation: 'Disable PasswordAuthentication inside Match blocks.'
+      });
+    }
+    const mEmpty = block.directives.get('permitemptypasswords');
+    if (mEmpty && mEmpty.toLowerCase() === 'yes') {
+      findings.push({
+        check: 'sshd-baseline',
+        severity: 'high',
+        title: `Match block (${block.header}) enables PermitEmptyPasswords`,
+        detail: `Conditional Match block "${block.header}" sets PermitEmptyPasswords to "yes".`,
+        recommendation: 'Disable PermitEmptyPasswords inside Match blocks.'
+      });
+    }
+    const mTriesRaw = block.directives.get('maxauthtries');
+    if (mTriesRaw !== undefined) {
+      const mTries = Number.parseInt(mTriesRaw, 10);
+      if (Number.isNaN(mTries) || mTries <= 0 || mTries > 4) {
+        findings.push({
+          check: 'sshd-baseline',
+          severity: 'medium',
+          title: `Match block (${block.header}) weakens MaxAuthTries`,
+          detail: `Conditional Match block "${block.header}" sets MaxAuthTries to "${mTriesRaw}".`,
+          recommendation: 'Keep MaxAuthTries <= 4 inside Match blocks.'
+        });
+      }
+    }
   }
 
   return {

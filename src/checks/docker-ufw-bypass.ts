@@ -7,8 +7,13 @@ export interface DockerPortBinding {
   containerPort: string;
 }
 
+function isLoopbackHostIp(hostIp: string): boolean {
+  const clean = hostIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return clean === '::1' || clean === '127.0.0.1' || clean.startsWith('127.');
+}
+
 /**
- * Parses `docker ps` output or port binding lines and detects 0.0.0.0 / ::: bindings
+ * Parses `docker ps` output or port binding lines and detects non-loopback port bindings
  * that bypass UFW iptables rules on Linux hosts.
  */
 export function checkDockerUfwBypass(dockerPsOutput: string): CheckResult<{ bindings: DockerPortBinding[] }> {
@@ -19,21 +24,24 @@ export function checkDockerUfwBypass(dockerPsOutput: string): CheckResult<{ bind
 
   const bindings: DockerPortBinding[] = [];
   const findings: CheckFinding[] = [];
-  const portRegex = /(0\.0\.0\.0|\[::\]|:::|::|127\.0\.0\.1|\[::1\]):?(\d+(?:-\d+)?)->(\d+(?:-\d+)?\/(?:tcp|udp))/g;
+  const portRegex =
+    /(?:(\[[0-9a-fA-F:]+\]|:::|::|\d{1,3}(?:\.\d{1,3}){3}):)?(\d+(?:-\d+)?)->(\d+(?:-\d+)?\/(?:tcp|udp|sctp))/g;
 
   for (const line of lines) {
     const tokens = line.split(/\s{2,}|\t+/);
-    const containerName = tokens[tokens.length - 1] ?? 'unknown';
+    const lastToken = tokens[tokens.length - 1] ?? 'unknown';
+    const containerName = lastToken.includes('->') ? 'unknown' : lastToken;
 
     let match: RegExpExecArray | null;
     portRegex.lastIndex = 0;
     while ((match = portRegex.exec(line)) !== null) {
-      const hostIp = match[1] === ':::' ? '::' : match[1];
+      const rawHostIp = match[1];
+      const hostIp = !rawHostIp ? '0.0.0.0' : rawHostIp === ':::' ? '::' : rawHostIp;
       const hostPort = match[2];
       const containerPort = match[3];
       bindings.push({ container: containerName, hostIp, hostPort, containerPort });
 
-      if (hostIp === '0.0.0.0' || hostIp === '::' || hostIp === '[::]') {
+      if (!isLoopbackHostIp(hostIp)) {
         findings.push({
           check: 'docker-ufw-bypass',
           severity: 'high',

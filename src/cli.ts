@@ -54,6 +54,9 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'check-tls' && args[1]) {
+    if (args[2] && !/^\d+$/.test(args[2])) {
+      throw new Error(`Invalid port: ${args[2]}`);
+    }
     const port = args[2] ? Number.parseInt(args[2], 10) : 443;
     if (Number.isNaN(port) || port < 1 || port > 65535) {
       throw new Error(`Invalid port: ${args[2]}`);

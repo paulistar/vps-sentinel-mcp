@@ -1,5 +1,7 @@
 import { CheckFinding, CheckResult, CheckSeverity } from '../types.js';
-import { assertSafePublicUrl, HostLookupFn } from '../utils/ssrf.js';
+import { FetchLike, HostLookupFn, safeFetchWithRedirects } from '../utils/ssrf.js';
+
+export type { FetchLike };
 
 export interface SecurityHeaderSpec {
   name: string;
@@ -40,6 +42,49 @@ export const REQUIRED_SECURITY_HEADERS: SecurityHeaderSpec[] = [
   }
 ];
 
+function hasWeakCspDirective(csp: string): string | null {
+  const directives = csp
+    .split(';')
+    .map((d) => d.trim())
+    .filter(Boolean);
+
+  let hasScriptOrDefault = false;
+
+  for (const dir of directives) {
+    const tokens = dir.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const name = tokens[0].toLowerCase();
+    if (name !== 'default-src' && name !== 'script-src') continue;
+
+    hasScriptOrDefault = true;
+    const values = tokens.slice(1).map((t) => t.toLowerCase());
+    const hasNonceOrHashOrStrict = values.some(
+      (v) =>
+        v.startsWith("'nonce-") ||
+        v.startsWith("'sha256-") ||
+        v.startsWith("'sha384-") ||
+        v.startsWith("'sha512-") ||
+        v === "'strict-dynamic'"
+    );
+
+    if (values.some((v) => v === '*' || v === 'http:' || v === 'https:' || v === 'data:')) {
+      return `CSP contains wildcard (*) or broad scheme in ${name}: "${csp.slice(0, 120)}".`;
+    }
+    if (values.includes("'unsafe-eval'")) {
+      return `CSP contains 'unsafe-eval' in ${name}: "${csp.slice(0, 120)}".`;
+    }
+    if (values.includes("'unsafe-inline'") && !hasNonceOrHashOrStrict) {
+      return `CSP contains unmitigated 'unsafe-inline' in ${name}: "${csp.slice(0, 120)}".`;
+    }
+  }
+
+  if (!hasScriptOrDefault) {
+    return `CSP is missing both default-src and script-src directives: "${csp.slice(0, 120)}".`;
+  }
+
+  return null;
+}
+
 /**
  * Audits a normalized header map for standard HTTP security headers.
  */
@@ -74,7 +119,7 @@ export function auditSecurityHeadersMap(
     present.push(spec.name);
 
     if (spec.name === 'strict-transport-security') {
-      const maxAgeMatch = /max-age=(\d+)/i.exec(val);
+      const maxAgeMatch = /max-age\s*=\s*"?(\d+)"?/i.exec(val);
       const maxAge = maxAgeMatch ? Number.parseInt(maxAgeMatch[1], 10) : 0;
       if (!maxAgeMatch || maxAge < 15_552_000) {
         findings.push({
@@ -86,12 +131,13 @@ export function auditSecurityHeadersMap(
         });
       }
     } else if (spec.name === 'content-security-policy') {
-      if (/(?:default-src|script-src)[^;]*(?:\s\*|'unsafe-inline'|'unsafe-eval')/i.test(val)) {
+      const cspIssue = hasWeakCspDirective(val);
+      if (cspIssue) {
         findings.push({
           check: 'http-security-headers',
           severity: 'medium',
           title: 'Permissive Content-Security-Policy directive',
-          detail: `CSP contains wildcard (*) or unsafe-inline/unsafe-eval in script/default-src: "${val.slice(0, 120)}".`,
+          detail: cspIssue,
           recommendation: spec.recommendation
         });
       }
@@ -121,38 +167,28 @@ export function auditSecurityHeadersMap(
   };
 }
 
-export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
-
 /**
- * Fetches HTTP headers from a target URL (with SSRF guard) and audits security headers.
+ * Fetches HTTP headers from a target URL (with SSRF guard, DNS pinning, and safe redirects) and audits security headers.
  */
 export async function checkHttpSecurityHeaders(
   targetUrl: string,
   options: { allowPrivateIps?: boolean; fetchFn?: FetchLike; lookup?: HostLookupFn } = {}
 ): Promise<CheckResult<{ url: string; status: number; present: string[]; missing: string[] }>> {
-  const safeUrl = await assertSafePublicUrl(targetUrl, {
+  const response = await safeFetchWithRedirects(targetUrl, {
     allowPrivateIps: options.allowPrivateIps,
-    lookup: options.lookup
+    lookup: options.lookup,
+    fetchFn: options.fetchFn,
+    maxBytes: 0,
+    maxRedirects: 5,
+    timeoutMs: 5000
   });
 
-  const fetchImpl = options.fetchFn ?? fetch;
-  const response = await fetchImpl(safeUrl.toString(), {
-    method: 'GET',
-    redirect: 'manual',
-    signal: AbortSignal.timeout(5000)
-  });
-
-  const headerMap: Record<string, string> = {};
-  response.headers.forEach((value, key) => {
-    headerMap[key.toLowerCase()] = value;
-  });
-
-  const audit = auditSecurityHeadersMap(headerMap);
+  const audit = auditSecurityHeadersMap(response.headers);
   return {
     ok: audit.ok,
     findings: audit.findings,
     metadata: {
-      url: safeUrl.toString(),
+      url: response.finalUrl,
       status: response.status,
       present: audit.metadata.present,
       missing: audit.metadata.missing

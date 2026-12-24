@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CheckFinding, CheckResult } from '../types.js';
-import { assertSafePublicUrl, HostLookupFn } from '../utils/ssrf.js';
+import { FetchLike, HostLookupFn, safeFetchWithRedirects } from '../utils/ssrf.js';
 
 export interface GdprLeakMetadata {
   url?: string;
@@ -10,41 +10,83 @@ export interface GdprLeakMetadata {
 }
 
 const EXTERNAL_FONT_PATTERN =
-  /https?:\/\/(?:fonts\.googleapis\.com|fonts\.gstatic\.com|use\.typekit\.net)[^\s"'<>)]*/gi;
+  /(?:https?:)?\/\/(?:fonts\.googleapis\.com|fonts\.gstatic\.com|use\.typekit\.net)[^\s"'<>)]*/gi;
 
-const TRACKER_SCRIPT_PATTERNS: Array<{ name: string; regex: RegExp }> = [
-  {
-    name: 'Google Tag Manager',
-    regex: /<script\b(?![^>]*\btype\s*=\s*["']text\/plain["'])[^>]*\bsrc\s*=\s*["'][^"']*googletagmanager\.com\/gtm\.js[^"']*["']/gi
-  },
-  {
-    name: 'Meta Pixel',
-    regex: /<script\b(?![^>]*\btype\s*=\s*["']text\/plain["'])[^>]*\bsrc\s*=\s*["'][^"']*connect\.facebook\.net[^"']*["']/gi
-  },
-  {
-    name: 'LinkedIn Insight',
-    regex: /<script\b(?![^>]*\btype\s*=\s*["']text\/plain["'])[^>]*\bsrc\s*=\s*["'][^"']*snap\.licdn\.com[^"']*["']/gi
-  },
-  {
-    name: 'TikTok Pixel',
-    regex: /<script\b(?![^>]*\btype\s*=\s*["']text\/plain["'])[^>]*\bsrc\s*=\s*["'][^"']*analytics\.tiktok\.com[^"']*["']/gi
-  }
+const TRACKER_SIGNATURES: Array<{ name: string; pattern: RegExp }> = [
+  { name: 'Google Tag Manager', pattern: /googletagmanager\.com\/(?:gtm\.js|gtag\/js)/i },
+  { name: 'Meta Pixel', pattern: /connect\.facebook\.net/i },
+  { name: 'LinkedIn Insight', pattern: /snap\.licdn\.com/i },
+  { name: 'TikTok Pixel', pattern: /analytics\.tiktok\.com/i }
 ];
+
+function getAttributeValue(attrs: string, attrName: string): string | null {
+  const regex = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const m = regex.exec(attrs);
+  if (!m) return null;
+  return (m[1] ?? m[2] ?? m[3] ?? '').trim();
+}
 
 export function auditHtmlForGdprThirdPartyLeaks(
   htmlContent: string,
   url?: string
 ): CheckResult<GdprLeakMetadata> {
+  const cleanHtml = htmlContent.replace(/<!--[\s\S]*?-->/g, '');
   const findings: CheckFinding[] = [];
   const externalFontMatches = new Set<string>();
+  const unconsentedTrackerSet = new Set<string>();
+  let hasJsonLd = false;
 
-  let fontMatch: RegExpExecArray | null;
-  EXTERNAL_FONT_PATTERN.lastIndex = 0;
-  while ((fontMatch = EXTERNAL_FONT_PATTERN.exec(htmlContent)) !== null) {
-    externalFontMatches.add(fontMatch[0]);
+  // Scan <link ...> tags for external fonts
+  const linkRegex = /<link\b([^>]*)>/gi;
+  let linkMatch: RegExpExecArray | null;
+  while ((linkMatch = linkRegex.exec(cleanHtml)) !== null) {
+    const href = getAttributeValue(linkMatch[1], 'href');
+    if (href) {
+      EXTERNAL_FONT_PATTERN.lastIndex = 0;
+      const fm = EXTERNAL_FONT_PATTERN.exec(href);
+      if (fm) externalFontMatches.add(fm[0]);
+    }
   }
-  const externalFontRequests = [...externalFontMatches];
 
+  // Scan <style ...>...</style> blocks for external font @import/url()
+  const styleRegex = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+  let styleMatch: RegExpExecArray | null;
+  while ((styleMatch = styleRegex.exec(cleanHtml)) !== null) {
+    EXTERNAL_FONT_PATTERN.lastIndex = 0;
+    let fm: RegExpExecArray | null;
+    while ((fm = EXTERNAL_FONT_PATTERN.exec(styleMatch[1])) !== null) {
+      externalFontMatches.add(fm[0]);
+    }
+  }
+
+  // Scan <script ...>...</script> tags linearly
+  const scriptRegex = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let scriptMatch: RegExpExecArray | null;
+  while ((scriptMatch = scriptRegex.exec(cleanHtml)) !== null) {
+    const attrs = scriptMatch[1];
+    const body = scriptMatch[2];
+    const scriptType = (getAttributeValue(attrs, 'type') ?? '').toLowerCase();
+
+    if (scriptType === 'application/ld+json') {
+      hasJsonLd = true;
+      continue;
+    }
+
+    if (scriptType === 'text/plain' || scriptType === 'javascript/blocked') {
+      continue;
+    }
+
+    const src = getAttributeValue(attrs, 'src') ?? '';
+    const combined = `${src}\n${body}`;
+
+    for (const tracker of TRACKER_SIGNATURES) {
+      if (tracker.pattern.test(combined)) {
+        unconsentedTrackerSet.add(tracker.name);
+      }
+    }
+  }
+
+  const externalFontRequests = [...externalFontMatches];
   if (externalFontRequests.length > 0) {
     findings.push({
       check: 'gdpr-third-party-leaks',
@@ -56,14 +98,7 @@ export function auditHtmlForGdprThirdPartyLeaks(
     });
   }
 
-  const unconsentedTrackers: string[] = [];
-  for (const tracker of TRACKER_SCRIPT_PATTERNS) {
-    tracker.regex.lastIndex = 0;
-    if (tracker.regex.test(htmlContent)) {
-      unconsentedTrackers.push(tracker.name);
-    }
-  }
-
+  const unconsentedTrackers = [...unconsentedTrackerSet];
   if (unconsentedTrackers.length > 0) {
     findings.push({
       check: 'gdpr-third-party-leaks',
@@ -74,8 +109,6 @@ export function auditHtmlForGdprThirdPartyLeaks(
         'Gate third-party analytics/ad scripts behind Consent Mode v2 (default denied) or type="text/plain" until explicit user consent.'
     });
   }
-
-  const hasJsonLd = /<script[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>/i.test(htmlContent);
 
   return {
     ok: findings.length === 0,
@@ -93,22 +126,19 @@ export async function checkGdprThirdPartyLeaks(
   url: string,
   options: {
     allowPrivateIps?: boolean;
-    fetchFn?: typeof fetch;
+    fetchFn?: FetchLike;
     lookup?: HostLookupFn;
   } = {}
 ): Promise<CheckResult<GdprLeakMetadata>> {
-  const safeUrl = await assertSafePublicUrl(url, {
+  const response = await safeFetchWithRedirects(url, {
     allowPrivateIps: options.allowPrivateIps,
-    lookup: options.lookup
+    lookup: options.lookup,
+    fetchFn: options.fetchFn,
+    maxBytes: 1_048_576,
+    maxRedirects: 5,
+    timeoutMs: 8_000
   });
-  const fetchImpl = options.fetchFn ?? fetch;
-  const response = await fetchImpl(safeUrl.toString(), {
-    method: 'GET',
-    redirect: 'manual',
-    signal: AbortSignal.timeout(8_000)
-  });
-  const html = await response.text();
-  return auditHtmlForGdprThirdPartyLeaks(html, safeUrl.toString());
+  return auditHtmlForGdprThirdPartyLeaks(response.bodyText, response.finalUrl);
 }
 
 export interface ToolManifestEntry {

@@ -11,6 +11,13 @@ import { checkHttpSecurityHeaders } from './checks/http-security-headers.js';
 import { checkSshdBaseline } from './checks/sshd-baseline.js';
 import { checkTlsExpiry } from './checks/tls-expiry.js';
 
+export const SERVER_VERSION = '1.0.0';
+
+export interface SentinelServerOptions {
+  /** Operator-controlled override only; never exposed as an LLM-controllable tool parameter. */
+  allowPrivateIps?: boolean;
+}
+
 function toTextResult(payload: unknown) {
   return {
     content: [
@@ -34,20 +41,20 @@ const TOOL_CATALOG = [
     name: 'audit_http_security_headers',
     description:
       'Read-only audit of HTTP security headers (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).',
-    parameterKeys: ['url', 'allowPrivateIps'],
+    parameterKeys: ['url'],
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   {
     name: 'audit_exposed_sensitive_paths',
     description:
       'Read-only probe for exposed /.env, /.git/HEAD, /phpinfo.php, and /backup.sql paths with SSRF guard.',
-    parameterKeys: ['baseUrl', 'allowPrivateIps'],
+    parameterKeys: ['baseUrl'],
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   {
     name: 'audit_tls_expiry',
     description: 'Read-only TLS certificate check via node:tls reporting validity and days remaining.',
-    parameterKeys: ['host', 'port', 'warnDays', 'allowPrivateIps'],
+    parameterKeys: ['host', 'port', 'warnDays'],
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   {
@@ -61,7 +68,7 @@ const TOOL_CATALOG = [
     name: 'audit_gdpr_third_party_leaks',
     description:
       'Read-only audit of HTML or live URLs for pre-consent Google Fonts, unconsented third-party trackers, and JSON-LD presence.',
-    parameterKeys: ['url', 'htmlContent', 'allowPrivateIps'],
+    parameterKeys: ['url', 'htmlContent'],
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   {
@@ -73,10 +80,13 @@ const TOOL_CATALOG = [
   },
 ];
 
-export function createSentinelServer(): McpServer {
+export function createSentinelServer(options: SentinelServerOptions = {}): McpServer {
+  const allowPrivateIps =
+    options.allowPrivateIps ?? process.env.VPS_SENTINEL_ALLOW_PRIVATE_IPS === 'true';
+
   const server = new McpServer({
     name: 'vps-sentinel-mcp',
-    version: '1.1.0'
+    version: SERVER_VERSION
   });
 
   server.registerTool(
@@ -96,12 +106,11 @@ export function createSentinelServer(): McpServer {
     {
       description: TOOL_CATALOG[1].description,
       inputSchema: {
-        url: z.string().url().describe('Target HTTPS or HTTP URL to inspect'),
-        allowPrivateIps: z.boolean().optional().default(false).describe('Allow private/loopback IPs (SSRF guard is enabled by default)')
+        url: z.string().url().describe('Target HTTPS or HTTP URL to inspect')
       },
       annotations: TOOL_CATALOG[1].annotations,
     },
-    async ({ url, allowPrivateIps }) => toTextResult(await checkHttpSecurityHeaders(url, { allowPrivateIps }))
+    async ({ url }) => toTextResult(await checkHttpSecurityHeaders(url, { allowPrivateIps }))
   );
 
   server.registerTool(
@@ -109,12 +118,11 @@ export function createSentinelServer(): McpServer {
     {
       description: TOOL_CATALOG[2].description,
       inputSchema: {
-        baseUrl: z.string().url().describe('Base URL of the target web server'),
-        allowPrivateIps: z.boolean().optional().default(false).describe('Allow private/loopback IPs (SSRF guard is enabled by default)')
+        baseUrl: z.string().url().describe('Base URL of the target web server')
       },
       annotations: TOOL_CATALOG[2].annotations,
     },
-    async ({ baseUrl, allowPrivateIps }) => toTextResult(await checkExposedSensitivePaths(baseUrl, { allowPrivateIps }))
+    async ({ baseUrl }) => toTextResult(await checkExposedSensitivePaths(baseUrl, { allowPrivateIps }))
   );
 
   server.registerTool(
@@ -124,12 +132,12 @@ export function createSentinelServer(): McpServer {
       inputSchema: {
         host: z.string().min(1).describe('Hostname to connect via TLS'),
         port: z.number().int().min(1).max(65535).optional().default(443),
-        warnDays: z.number().int().min(1).optional().default(14),
-        allowPrivateIps: z.boolean().optional().default(false).describe('Allow private/loopback IPs (SSRF guard is enabled by default)')
+        warnDays: z.number().int().min(1).optional().default(14)
       },
       annotations: TOOL_CATALOG[3].annotations,
     },
-    async ({ host, port, warnDays, allowPrivateIps }) => toTextResult(await checkTlsExpiry(host, { port, warnDays, allowPrivateIps }))
+    async ({ host, port, warnDays }) =>
+      toTextResult(await checkTlsExpiry(host, { port, warnDays, allowPrivateIps }))
   );
 
   server.registerTool(
@@ -150,12 +158,11 @@ export function createSentinelServer(): McpServer {
       description: TOOL_CATALOG[5].description,
       inputSchema: {
         url: z.string().url().optional().describe('Target HTTPS or HTTP URL to inspect'),
-        htmlContent: z.string().optional().describe('Raw HTML string to audit offline'),
-        allowPrivateIps: z.boolean().optional().default(false).describe('Allow private/loopback IPs (SSRF guard is enabled by default)')
+        htmlContent: z.string().optional().describe('Raw HTML string to audit offline')
       },
       annotations: TOOL_CATALOG[5].annotations,
     },
-    async ({ url, htmlContent, allowPrivateIps }) => {
+    async ({ url, htmlContent }) => {
       if (htmlContent !== undefined) {
         return toTextResult(auditHtmlForGdprThirdPartyLeaks(htmlContent, url));
       }
@@ -176,7 +183,7 @@ export function createSentinelServer(): McpServer {
     async () =>
       toTextResult({
         server: 'vps-sentinel-mcp',
-        version: '1.1.0',
+        version: SERVER_VERSION,
         tools: computeToolManifestHash(TOOL_CATALOG),
       })
   );

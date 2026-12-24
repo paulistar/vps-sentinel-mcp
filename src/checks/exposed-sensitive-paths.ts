@@ -1,6 +1,10 @@
 import { CheckFinding, CheckResult } from '../types.js';
-import { assertSafePublicUrl, HostLookupFn } from '../utils/ssrf.js';
-import { FetchLike } from './http-security-headers.js';
+import {
+  assertSafePublicUrl,
+  FetchLike,
+  HostLookupFn,
+  safeFetchWithRedirects
+} from '../utils/ssrf.js';
 
 export const SENSITIVE_PATHS = ['/.env', '/.git/HEAD', '/phpinfo.php', '/backup.sql'] as const;
 
@@ -20,6 +24,9 @@ function isLikelyHtmlFallback(contentType: string | null, bodySample: string): b
 }
 
 function matchesSensitiveArtifact(path: string, contentType: string | null, bodySample: string): boolean {
+  if (bodySample.length === 0) {
+    return false;
+  }
   if (isLikelyHtmlFallback(contentType, bodySample) && path !== '/phpinfo.php') {
     return false;
   }
@@ -34,13 +41,13 @@ function matchesSensitiveArtifact(path: string, contentType: string | null, body
     case '/backup.sql':
       return /(?:CREATE\s+TABLE|INSERT\s+INTO|--\s*(?:PostgreSQL|MySQL|MariaDB|pg_dump))/i.test(bodySample);
     default:
-      return true;
+      return false;
   }
 }
 
 /**
  * Probes sensitive paths (/.env, /.git/HEAD, /phpinfo.php, /backup.sql) on a target URL
- * with SSRF protection enabled by default and content-signature checks to prevent SPA false positives.
+ * with SSRF protection, DNS pinning, bounded stream reads, and content-signature checks.
  */
 export async function checkExposedSensitivePaths(
   baseUrl: string,
@@ -51,22 +58,27 @@ export async function checkExposedSensitivePaths(
     lookup: options.lookup
   });
 
-  const fetchImpl = options.fetchFn ?? fetch;
+  const baseHref = safeBase.href.endsWith('/') ? safeBase.href : `${safeBase.href}/`;
   const probes: PathProbeResult[] = [];
   const findings: CheckFinding[] = [];
 
   for (const sensitivePath of SENSITIVE_PATHS) {
-    const target = new URL(sensitivePath, safeBase.origin).toString();
-    const res = await fetchImpl(target, {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(5000)
+    const target = new URL(sensitivePath.slice(1), baseHref).toString();
+    const res = await safeFetchWithRedirects(target, {
+      allowPrivateIps: options.allowPrivateIps,
+      lookup: options.lookup,
+      fetchFn: options.fetchFn,
+      headers: { Range: 'bytes=0-2047' },
+      maxBytes: 2048,
+      maxRedirects: 3,
+      timeoutMs: 5000
     });
+
     let exposed = false;
     if (res.status >= 200 && res.status < 300) {
-      const contentType = res.headers?.get('content-type') ?? null;
-      const bodySample = typeof res.text === 'function' ? (await res.text()).slice(0, 2048) : '';
-      exposed = bodySample.length === 0 ? true : matchesSensitiveArtifact(sensitivePath, contentType, bodySample);
+      const contentType = res.headers['content-type'] ?? null;
+      const bodySample = res.bodyText.slice(0, 2048);
+      exposed = matchesSensitiveArtifact(sensitivePath, contentType, bodySample);
     }
     probes.push({ path: sensitivePath, status: res.status, exposed });
 
@@ -85,7 +97,7 @@ export async function checkExposedSensitivePaths(
     ok: findings.length === 0,
     findings,
     metadata: {
-      baseUrl: safeBase.origin,
+      baseUrl: baseHref,
       probes
     }
   };
