@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { checkDockerUfwBypass } from './checks/docker-ufw-bypass.js';
 import { checkExposedSensitivePaths } from './checks/exposed-sensitive-paths.js';
+import { checkGdprThirdPartyLeaks } from './checks/gdpr-third-party-leaks.js';
 import { checkHttpSecurityHeaders } from './checks/http-security-headers.js';
 import { checkSshdBaseline } from './checks/sshd-baseline.js';
 import { checkTlsExpiry } from './checks/tls-expiry.js';
@@ -19,7 +20,8 @@ function printHelp(): void {
     '  vps-sentinel-mcp check-paths <baseUrl>',
     '  vps-sentinel-mcp check-tls <host> [port]',
     '  vps-sentinel-mcp check-sshd <path-to-sshd_config>',
-    '  vps-sentinel-mcp check-docker <path-to-docker-ps-output>'
+    '  vps-sentinel-mcp check-docker <path-to-docker-ps-output>',
+    '  vps-sentinel-mcp check-gdpr <url>'
   ].join('\n'));
 }
 
@@ -71,6 +73,12 @@ async function main(): Promise<void> {
   if (cmd === 'check-docker' && args[1]) {
     const content = fs.readFileSync(args[1], 'utf8');
     const result = checkDockerUfwBypass(content);
+    console.log(JSON.stringify(result, null, 2));
+    process.exit(result.ok ? 0 : 1);
+  }
+
+  if (cmd === 'check-gdpr' && args[1]) {
+    const result = await checkGdprThirdPartyLeaks(args[1]);
     console.log(JSON.stringify(result, null, 2));
     process.exit(result.ok ? 0 : 1);
   }
